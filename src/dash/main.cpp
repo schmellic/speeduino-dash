@@ -60,6 +60,7 @@ static const char UPLOAD_PAGE[] PROGMEM = R"HTML(<!doctype html><meta name=viewp
 <input type=file id=g><br><br>
 <button onclick="go('g','/bridge')" style="padding:.6em 1.2em">Update bridge</button>
 <p id=s></p>
+<p><a href=/status style="color:#8cf">Live status</a></p>
 <p><a href=/fuel style="color:#8cf">Fuel calibration</a></p>
 <p style="color:#999;font-size:.85em">The bridge is updated over ESP-NOW and must be powered and heard by the dash. The dash screens freeze while it runs (about 30 seconds). If Choose file does nothing, close this sign-in window and open http://192.168.4.1 in Chrome or Safari.</p>
 <script>
@@ -217,10 +218,19 @@ static float fuelMv = -1;                    // slowly filtered voltage at D34, 
 
 static void fuelRebuild() {
   nFuelTbl = 0;
+  // A default point is only used beyond the ends of the recorded range, and only if it carries the curve on the right way.
+  // (It used to be dropped only if a recorded point sat within 4 ohm, which left a stray "75 ohm = 5 L" between real points.)
+  float minOhm = 1e9f, maxOhm = -1e9f, minL = 1e9f, maxL = -1e9f;
+  for (int i = 0; i < nFuelUser; i++) {
+    minOhm = min(minOhm, fuelUser[i].ohms);
+    maxOhm = max(maxOhm, fuelUser[i].ohms);
+    minL = min(minL, fuelUser[i].litres);
+    maxL = max(maxL, fuelUser[i].litres);
+  }
   for (const FuelPt &d : FUEL_DEFAULT) {
-    bool covered = false;
-    for (int i = 0; i < nFuelUser; i++) if (fabsf(fuelUser[i].ohms - d.ohms) < 4.0f) covered = true;
-    if (!covered) fuelTbl[nFuelTbl++] = d;
+    bool beyondEmpty = d.ohms >= maxOhm + 4.0f && d.litres < minL;
+    bool beyondFull = d.ohms <= minOhm - 4.0f && d.litres > maxL;
+    if (!nFuelUser || beyondEmpty || beyondFull) fuelTbl[nFuelTbl++] = d;
   }
   for (int i = 0; i < nFuelUser; i++) fuelTbl[nFuelTbl++] = fuelUser[i];
   for (int i = 1; i < nFuelTbl; i++) {   // insertion sort, high ohms (empty) first
@@ -333,6 +343,7 @@ static void fuelRoutes() {
 }
 
 static void updateFuelCell();
+static void statusRoutes();   // defined with the telemetry code further down
 
 static void webSetup() {
   web.on("/", HTTP_GET, []() {
@@ -361,6 +372,7 @@ static void webSetup() {
 #endif
   });
   fuelRoutes();
+  statusRoutes();
   web.onNotFound([]() {   // connectivity checks and any other address land on the upload page
     web.sendHeader("Location", "http://192.168.4.1/", true);
     web.send(302, "text/plain", "");
@@ -425,6 +437,49 @@ static bool getTelemetry(Telemetry &t) {
   memcpy(&t, (const void *)&latest, sizeof(t));
   return millis() - lastRxMs < STALE_MS && t.linkOk;
 #endif
+}
+
+// ---- Live status page (http://192.168.4.1/status): what the dash is receiving, for checks with no USB access --------
+static const char STATUS_PAGE[] PROGMEM = R"HTML(<!doctype html><meta name=viewport content="width=device-width,initial-scale=1">
+<body style="font-family:sans-serif;background:#111;color:#eee;max-width:420px;margin:1em auto;padding:0 1em">
+<h2>Live status</h2>
+<p id=l style="font-size:1.2em">...</p>
+<table id=t style="width:100%;border-collapse:collapse;font-size:1.15em"></table>
+<p><a href=/ style="color:#8cf">Back</a></p>
+<script>
+var last=null,lastAt=0;
+function st(){fetch('/status/data').then(function(r){return r.json()}).then(function(d){
+var now=Date.now(),rate=last===null?'':Math.round((d.packets-last)*1000/(now-lastAt));last=d.packets;lastAt=now;
+var heard=d.age>=0&&d.age<500,l=document.getElementById('l');
+l.textContent=!heard?'Bridge: not heard':(d.link?'Bridge and ECU: OK':'Bridge heard, no ECU data');
+l.style.color=heard&&d.link?'#4d6':'#f80';
+var n='--',v=heard&&d.link,rows=[['RPM',v?d.rpm:n],['MAP kPa',v?d.map:n],['Head temp C',v?d.clt:n],['Intake C',v?d.iat:n],
+['Battery V',v?(d.batt/1000).toFixed(1):n],['Throttle %',v?d.tps:n],['Advance deg',v?d.adv:n],['AFR',v&&d.o2?(d.o2/10).toFixed(1):n],
+['AFR target',v&&d.target?(d.target/10).toFixed(1):n],['Fuel',d.ohms===null?n:d.litres+' L ('+d.ohms+' ohm)'],
+['Packets/s',rate],['Last packet ms',d.age<0?'never':d.age],['Dash up s',d.up]];
+document.getElementById('t').innerHTML=rows.map(function(r){return '<tr style="border-bottom:1px solid #333"><td>'+r[0]+'</td><td style="text-align:right">'+r[1]+'</td></tr>'}).join('')})
+.catch(function(){document.getElementById('l').textContent='Dash not answering'})}
+setInterval(st,1000);st();
+</script>)HTML";
+
+static void statusRoutes() {
+  web.on("/status", HTTP_GET, []() { web.send_P(200, "text/html", STATUS_PAGE); });
+  web.on("/status/data", HTTP_GET, []() {
+    Telemetry t;
+    memcpy(&t, (const void *)&latest, sizeof(t));
+    float o = fuelOhms();
+    char fuel[48];
+    if (isnan(o)) snprintf(fuel, sizeof(fuel), "\"ohms\":null,\"litres\":null");
+    else snprintf(fuel, sizeof(fuel), "\"ohms\":%.1f,\"litres\":%.1f", o, fuelLitres(o));
+    char b[320];
+    snprintf(b, sizeof(b),
+             "{\"packets\":%u,\"age\":%ld,\"link\":%u,\"rpm\":%u,\"map\":%u,\"clt\":%d,\"iat\":%d,\"batt\":%u,\"tps\":%u,"
+             "\"adv\":%d,\"o2\":%u,\"target\":%u,%s,\"up\":%lu}",
+             (unsigned)rxGood, rxGood ? (long)(millis() - lastRxMs) : -1L, (unsigned)t.linkOk, (unsigned)t.rpm, (unsigned)t.mapKpa,
+             (int)t.cltC, (int)t.iatC, (unsigned)t.battMv, (unsigned)t.tpsPct, (int)t.advanceDeg, (unsigned)t.o2Raw,
+             (unsigned)t.afrTarget, fuel, (unsigned long)(millis() / 1000));
+    web.send(200, "application/json", b);
+  });
 }
 
 // ---- Tach: numerals on a dark ring that lights green / orange / red ------------------------------------------------------

@@ -341,3 +341,9 @@ Supersedes the cell order and the peak head panel in "Info screen design (2026-1
 
 ### First test on car power only (2026-11-27)
 - Dash and bridge both powered from the ignition (no USB, no laptop): the dash shows live data and looks good (user). Engine not yet started. Still to check with the engine running: RPM, MAP, AFR, CLT (reads 0 C on the bench: check against TunerStudio), and the AFR warning thresholds.
+
+## Fuel calibrated to 30 L; stray default point fixed; status page (2026-12-26)
+- User's recorded points (ohms / L): 80/0, 55.5/5, 29.9/10, 25.4/15, 21.1/20, 16.1/25, 12.4/30. Smooth from 10 L up (about 4.5 ohm per 5 L). Above 30 L the curve still runs to the default 8 ohm = 40 L; record brim full at a fill-up.
+- Bug: the default 75 ohm = 5 L point survived (the 80 ohm point was 5 ohm away, the rule was 4), so the gauge would have read 5 L from 75 down to 55.5 ohm. Now default points are only used beyond the ends of the recorded range. Checked by running the firmware's table code on the laptop with these points (75 ohm -> 1.0 L).
+- New page http://192.168.4.1/status: live telemetry, bridge/ECU state, packet rate and age, fuel ohms/litres. In the dash Wi-Fi window (first 120 s after power-on, stays while a device is connected).
+- NOT yet flashed to the dash (built: dash 87.5% flash, dash_sim OK). The dash has no USB access in the car: flash over Wi-Fi. Recorded points are in NVS and survive the update.
